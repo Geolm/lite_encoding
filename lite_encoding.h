@@ -40,7 +40,8 @@ real-time compression tasks (e.g., texture transcoding, delta signaling).
         during promotion to prevent high-frequency jitter in the alphabet 
         ranking, ensuring stability in textures with localized noise.
 
-  - Static model : user provides an histogram and the best k is computed.
+  - Static model : user provides an histogram and the best k is computed,
+        choosing Rice or Go3 coding per model when it minimizes the bit count.
 
   - Soft K adaptation
         Updates k after LE_K_TREND_THRESHOLD consecutive change signals.
@@ -70,6 +71,10 @@ USAGE:
 #define LE_ALPHABET_SIZE (256U)
 #define LE_K_TREND_THRESHOLD (12)
 #define LE_Q_ESCAPE_SIZE (10)
+#define LE_MAX_K (8)
+#define LE_MAX_GO3_K (6)
+#define LE_K_GOLOMB3 (1U << 6)
+#define LE_K_PARAM_MASK (0x0fU)
 #ifdef _MSC_VER
     #include <intrin.h>
     #pragma intrinsic(_BitScanForward64)
@@ -115,7 +120,7 @@ typedef struct le_model
 {
     uint8_t alphabet[LE_ALPHABET_SIZE];
     uint8_t index[LE_ALPHABET_SIZE];
-    uint8_t k;  // rice k-value
+    uint8_t k;  // rice k-value, or LE_K_GOLOMB3 | k for static Go3 models
     uint8_t q_escape;
     int8_t k_trend;
     uint16_t num_symbols;
@@ -336,6 +341,7 @@ static inline void le_static_model_init(le_model *model, const uint32_t* histogr
     uint64_t min_total_bits = UINT64_MAX;
 
     uint64_t q_count[LE_ALPHABET_SIZE]; // rank counts bucketed by q = rank >> k
+    uint64_t rem_bits_sum[LE_ALPHABET_SIZE];
 
     for (uint8_t candidate_k = 0; candidate_k < 8; ++candidate_k)
     {
@@ -380,6 +386,50 @@ static inline void le_static_model_init(le_model *model, const uint32_t* histogr
         }
     }
 
+    for (uint8_t candidate_k = 0; candidate_k <= LE_MAX_GO3_K; ++candidate_k)
+    {
+        uint32_t cut = 1u << candidate_k;
+        uint32_t max_q = 0;
+        uint64_t suffix = 0;
+
+        memset(q_count, 0, sizeof(q_count));
+        memset(rem_bits_sum, 0, sizeof(rem_bits_sum));
+        for (uint32_t index = 0; index < LE_ALPHABET_SIZE; ++index)
+        {
+            uint32_t count = freq_table[index].count;
+            if (count == 0) continue;
+
+            uint32_t q = ((index >> candidate_k) * 171u) >> 9;
+            uint32_t r = index - q * (3u << candidate_k);
+            q_count[q] += count;
+            rem_bits_sum[q] += (uint64_t)count * ((r < cut) ? (candidate_k + 1) : (candidate_k + 2));
+            suffix += count;
+            if (q > max_q)
+                max_q = q;
+        }
+
+        uint32_t max_q_escape = max_q + 1;
+        if (max_q_escape > 31)
+            max_q_escape = 31;
+        if (max_q_escape > 32u - (uint32_t)(candidate_k + 2))
+            max_q_escape = 32u - (uint32_t)(candidate_k + 2);
+
+        uint64_t prefix = 0;
+        for (uint32_t q = 1; q <= max_q_escape; ++q)
+        {
+            suffix -= q_count[q - 1];
+            prefix += q_count[q - 1] * q + rem_bits_sum[q - 1];
+
+            uint64_t total_bits = suffix * (q + 9) + prefix;
+            if (total_bits < min_total_bits)
+            {
+                min_total_bits = total_bits;
+                best_k = (uint8_t)(LE_K_GOLOMB3 | candidate_k);
+                best_q_escape = (uint8_t)q;
+            }
+        }
+    }
+
     // compute the actual number of symbols as it could be lower if some symbols are not in stream
     uint32_t i=0;
     while (i<num_symbols && freq_table[i].count > 0)
@@ -398,7 +448,13 @@ static inline void le_static_model_load(le_model *model, const uint8_t* alphabet
     *model = (le_model) {0};
     memcpy(model->alphabet, alphabet, num_symbols);
     model->is_static = true;
-    model->k = k;
+
+    uint8_t k_value = k & LE_K_PARAM_MASK;
+    if (k & LE_K_GOLOMB3)
+        model->k = (uint8_t)(LE_K_GOLOMB3 | ((k_value > LE_MAX_GO3_K) ? LE_MAX_GO3_K : k_value));
+    else
+        model->k = (k_value > LE_MAX_K) ? LE_MAX_K : k_value;
+
     model->q_escape = q_escape;
     model->num_symbols = (uint16_t)num_symbols;
 
@@ -464,6 +520,79 @@ static inline uint8_t rice_decode(le_stream *s, uint8_t k, uint8_t q_escape)
 }
 
 // ----------------------------------------------------------------------------------------------------------------------------
+static inline void golomb3_encode(le_stream* s, uint32_t value, uint8_t k, uint8_t q_escape)
+{
+    uint32_t q = (((value >> k) * 171u) >> 9);
+    uint32_t r = value - q * (3u << k);
+    uint32_t q_limit = q_escape;
+
+    q = (q >= q_limit) ? q_limit : q;
+    le_write_bits(s, (1ULL << q) - 1ULL, (uint8_t)(q + 1));
+
+    if (q == q_limit)
+        le_write_byte(s, value);
+    else
+    {
+        uint32_t cut = 1u << k;
+        if (r < cut)
+            le_write_bits(s, r, (uint8_t)(k + 1));
+        else
+        {
+            uint32_t li = r - cut;
+            uint32_t code = cut + (li >> 1);
+            code |= (li & 1u) << (k + 1);
+            le_write_bits(s, code, (uint8_t)(k + 2));
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------------------------------------------------------
+static inline uint8_t golomb3_decode(le_stream* s, uint8_t k, uint8_t q_escape)
+{
+    if (s->bits_available < 32)
+        le_refill(s);
+
+    uint32_t q = le_ctz64(~s->bit_reservoir | (1ULL << 63));
+    uint32_t q_limit = q_escape;
+
+    if (q >= q_limit)
+    {
+        if ((q_limit + 1) >= 64 || s->bits_available < (q_limit + 1))
+        {
+            s->status = LE_BUFFER_OVERRUN;
+            return 0;
+        }
+        s->bit_reservoir >>= (q_limit + 1);
+        s->bits_available -= (q_limit + 1);
+        return le_read_byte(s);
+    }
+
+    uint32_t cut = 1u << k;
+    uint32_t short_bits = k + 1;
+    uint32_t prefix_bits = q + 1;
+    if (prefix_bits >= 64)
+    {
+        s->status = LE_BUFFER_OVERRUN;
+        return 0;
+    }
+
+    uint64_t shifted = s->bit_reservoir >> prefix_bits;
+    uint32_t v = (uint32_t)(shifted & ((1u << short_bits) - 1u));
+    uint32_t total_bits = prefix_bits + short_bits + ((v < cut) ? 0u : 1u);
+    if ((total_bits >= 64) || (s->bits_available < total_bits))
+    {
+        s->status = LE_BUFFER_OVERRUN;
+        return 0;
+    }
+
+    s->bit_reservoir >>= total_bits;
+    s->bits_available -= total_bits;
+
+    uint32_t r = (v < cut) ? v : (cut + (((v - cut) << 1) | (uint32_t)((shifted >> short_bits) & 1u)));
+    return (uint8_t)(q * (3u << k) + r);
+}
+
+// ----------------------------------------------------------------------------------------------------------------------------
 static inline void le_model_update_k(le_model* model, uint8_t value)
 {
     if (value < (1U << model->k) && model->k > 0) 
@@ -512,7 +641,10 @@ static inline void le_encode_symbol(le_stream *s, le_model *model, uint8_t value
     
     if (model->is_static)
     {
-        rice_encode(s, index, model->k, model->q_escape);
+        if (model->k & LE_K_GOLOMB3)
+            golomb3_encode(s, index, model->k & LE_K_PARAM_MASK, model->q_escape);
+        else
+            rice_encode(s, index, model->k & LE_K_PARAM_MASK, model->q_escape);
     }
     else
     {
@@ -529,7 +661,10 @@ static inline uint8_t le_decode_symbol(le_stream *restrict s, le_model *restrict
 
     if (model->is_static)
     {
-        index = rice_decode(s, model->k, model->q_escape);
+        if (model->k & LE_K_GOLOMB3)
+            index = golomb3_decode(s, model->k & LE_K_PARAM_MASK, model->q_escape);
+        else
+            index = rice_decode(s, model->k & LE_K_PARAM_MASK, model->q_escape);
     }
     else
     {

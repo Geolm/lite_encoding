@@ -206,6 +206,100 @@ TEST rice_all_values(void)
 }
 
 /*
+ * Go3 coder: roundtrip every 8-bit value for k = 0..LE_MAX_GO3_K with an
+ * escape-heavy threshold, a moderate threshold, and the largest threshold
+ * whose reads still fit inside the 64-bit reservoir refill window.
+ */
+TEST golomb3_all_values(void)
+{
+    static uint8_t buffer[4096];
+
+    for (uint8_t k = 0; k <= LE_MAX_GO3_K; ++k)
+    {
+        const uint8_t thresholds[] = {1, 4, (uint8_t)(32 - (k + 2))};
+        for (size_t t = 0; t < sizeof(thresholds); ++t)
+        {
+            uint8_t q_escape = thresholds[t];
+            le_stream stream;
+            le_init(&stream, buffer, sizeof(buffer));
+            le_begin_encode(&stream);
+
+            for (uint32_t v = 0; v < 256; ++v)
+                golomb3_encode(&stream, v, k, q_escape);
+
+            ASSERT_EQ(stream.status, LE_OK);
+            size_t size = le_end_encode(&stream);
+            ASSERT_EQ(stream.status, LE_OK);
+            ASSERT_NEQ((int)size, 0);
+
+            le_init(&stream, buffer, sizeof(buffer));
+            le_begin_decode(&stream);
+
+            for (uint32_t v = 0; v < 256; ++v)
+            {
+                uint8_t got = golomb3_decode(&stream, k, q_escape);
+                ASSERT_EQ((int)got, (int)v);
+                ASSERT_EQ(stream.status, LE_OK);
+            }
+
+            le_end_decode(&stream);
+        }
+    }
+
+    PASS();
+}
+
+/* Static model selects Go3 when its histogram cost wins and roundtrips via load. */
+TEST static_golomb3_model(void)
+{
+    static uint8_t buffer[32768];
+
+    uint32_t histogram[LE_ALPHABET_SIZE] = {0};
+    const uint32_t counts[13] = {1000, 800, 640, 512, 410, 328, 262, 210, 168, 134, 107, 86, 69};
+    for (uint32_t i = 0; i < 13; ++i)
+        histogram[i] = counts[i];
+
+    le_model model;
+    le_static_model_init(&model, histogram, LE_ALPHABET_SIZE);
+
+    ASSERT_EQ(model.is_static, 1);
+    ASSERT_NEQ(model.k & LE_K_GOLOMB3, 0);
+    ASSERT_EQ((model.k & LE_K_PARAM_MASK) <= LE_MAX_GO3_K, 1);
+    ASSERT_EQ((int)model.num_symbols, 13);
+
+    const uint8_t initial_k = model.k;
+    const uint8_t initial_q_escape = model.q_escape;
+    uint8_t saved_alphabet[LE_ALPHABET_SIZE];
+    memcpy(saved_alphabet, model.alphabet, LE_ALPHABET_SIZE);
+
+    le_stream stream;
+    le_init(&stream, buffer, sizeof(buffer));
+    le_begin_encode(&stream);
+
+    for (uint32_t i = 0; i < 4096; ++i)
+        le_encode_symbol(&stream, &model, saved_alphabet[i % 13]);
+
+    ASSERT_EQ(stream.status, LE_OK);
+    ASSERT_NEQ(le_end_encode(&stream), 0);
+    ASSERT_EQ(stream.status, LE_OK);
+    ASSERT_EQ(model.k, initial_k);
+
+    le_init(&stream, buffer, sizeof(buffer));
+    le_begin_decode(&stream);
+
+    le_model dec_model;
+    le_static_model_load(&dec_model, saved_alphabet, 13, initial_k, initial_q_escape);
+
+    for (uint32_t i = 0; i < 4096; ++i)
+        ASSERT_EQ(saved_alphabet[i % 13], le_decode_symbol(&stream, &dec_model));
+    ASSERT_EQ(stream.status, LE_OK);
+
+    le_end_decode(&stream);
+
+    PASS();
+}
+
+/*
  * Dynamic symbol coder over several data shapes. The decoder must reproduce
  * every symbol, and once the full stream is consumed the encoder and decoder
  * models must be bit-identical (alphabet, index, k, k_trend, num_symbols).
@@ -602,6 +696,8 @@ int main(void)
     RUN_TEST(delta);
     RUN_TEST(overrun);
     RUN_TEST(rice_all_values);
+    RUN_TEST(golomb3_all_values);
+    RUN_TEST(static_golomb3_model);
     RUN_TEST(symbols_patterns);
     RUN_TEST(literals_patterns);
     RUN_TEST(deltas_full_range);

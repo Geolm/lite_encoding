@@ -4,7 +4,7 @@ A header-only, adaptive entropy coding library written in C11.
 
 ## Overview
 
-Lite Encoding implements a **Rice-Golomb** backend paired with a Move-To-Front (MTF) Alphabet. This combination captures categorical redundancy (repetitive patterns) and numerical sparsity. The library also provides small delta (signed) and small literal encoding functions with a soft K adaptation.
+Lite Encoding implements a **Rice-Golomb** backend paired with a Move-To-Front (MTF) Alphabet. This combination captures categorical redundancy (repetitive patterns) and numerical sparsity. Static models can also select **Go3** coding per model when it is cheaper for the histogram. The library also provides small delta (signed) and small literal encoding functions with a soft K adaptation.
 
 Data flows through a 64-bit bit reservoir, so bit-level I/O is buffered into a single word instead of hitting memory byte by byte.
 
@@ -18,14 +18,16 @@ The library employs a "Soft K" mechanism to track data magnitude trends. Instead
 
 `k` only increments or decrements when the trend exceeds `LE_K_TREND_THRESHOLD` (12). This heuristic ensures that the coder remains stable in the presence of noise while eventually adapting to new statistical regions in the bitstream.
 
-### Rice Coder & Escape
+### Rice / Go3 Coder & Escape
 
-A value is split into a quotient `q = value >> k` and a remainder `r = value & ((1 << k) - 1)`, written as `q` ones, a single zero, then `k` bits of `r`.
+Rice coding splits a value into a quotient `q = value >> k` and a remainder `r = value & ((1 << k) - 1)`, written as `q` ones, a single zero, then `k` bits of `r`.
+
+Static models may instead select Go3 for a model: the divisor is `m = 3 * 2^k`, the quotient `q = floor(value / m)` is written as `q` ones and a single zero, and the remainder `r = value - q * m` uses truncated binary (`k + 1` bits when `r < 2^k`, otherwise `k + 2` bits). Go3 is chosen only when its exact histogram bit count beats Rice. The model's `k` byte carries the mode flag in bit 6 (`LE_K_GOLOMB3`); lower bits hold the `k` parameter.
 
 Values with `q >= q_escape` are written in "escape" form instead: `q_escape` ones, a zero, and the full value as a raw byte. This bounds the worst-case cost and keeps every read inside the 64-bit reservoir:
 
 - **Dynamic models** use the fixed `q_escape_for_k` table (4 for `k` <= 6, i.e. no escape; 255 otherwise).
-- **Static models** store their own `q_escape` in the model, chosen jointly with `k` at init time to minimize total bits for the given histogram.
+- **Static models** store their own `q_escape` in the model, chosen jointly with `k` and the Rice/Go3 mode at init time to minimize total bits for the given histogram.
 
 ---
 
@@ -34,8 +36,8 @@ Values with `q >= q_escape` are written in "escape" form instead: `q_escape` one
 | Function | Usage |
 |------:|------:|
 | `le_dynamic_model_init(model)` | Adaptive model: identity alphabet, `k = 2`. Adapts via MTF promotion + soft K. |
-| `le_static_model_init(model, histogram, num_symbols)` | Builds a sorted alphabet from a user histogram and searches the best `(k, q_escape)` pair. Never adapts. |
-| `le_static_model_load(model, alphabet, num_symbols, k, q_escape)` | Decoder side: reconstructs a static model from the serialized state (one byte per alphabet entry, plus `k` and `q_escape`). |
+| `le_static_model_init(model, histogram, num_symbols)` | Builds a sorted alphabet from a user histogram and searches the best `(k, q_escape)` pair, selecting Go3 when it beats Rice. Never adapts. |
+| `le_static_model_load(model, alphabet, num_symbols, k, q_escape)` | Decoder side: reconstructs a static model from the serialized state (one byte per alphabet entry, plus `k` and `q_escape`; `k` keeps the Go3 flag in bit 6). |
 
 Maximize efficiency through specialization: use **multiple** model instances to track different data streams. One model per data type ensures the history remains relevant and the compression stays tight.
 
