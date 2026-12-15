@@ -130,12 +130,35 @@ typedef struct le_model
 // ----------------------------------------------------------------------------------------------------------------------------
 static inline void le_refill(le_stream* s)
 {
-    // pull bytes into the reservoir until it's full enough for any standard read
+    // pull bytes into the reservoir until it's full enough for any standard read. The byte sequence is
+    // the one of a byte-at-a-time refill (same count, same order, same stop condition, so a corrupted
+    // stream overruns identically), fetched 4 bytes at a time while at least 4 remain
     while (s->bits_available <= 56 && s->position < s->size)
     {
-        s->bit_reservoir |= ((uint64_t)s->buffer[s->position]) << s->bits_available;
-        s->bits_available += 8;
-        s->position++;
+        // bytes the byte-at-a-time loop would add before bits_available exceeds 56, clamped to the buffer;
+        // bits_available + 8 * take <= 64 holds by the take formula, the reservoir never overflows
+        uint32_t take = ((uint32_t)(56 - s->bits_available) >> 3) + 1;
+        uint32_t have = (uint32_t)(s->size - s->position);
+        if (take > have)
+            take = have;
+
+        while (take >= 4)
+        {
+            uint32_t word;
+            memcpy(&word, &s->buffer[s->position], sizeof(word));
+            s->bit_reservoir |= (uint64_t)word << s->bits_available;
+            s->bits_available += 32;
+            s->position += 4;
+            take -= 4;
+        }
+
+        while (take > 0)
+        {
+            s->bit_reservoir |= ((uint64_t)s->buffer[s->position]) << s->bits_available;
+            s->bits_available += 8;
+            s->position++;
+            take--;
+        }
     }
 }
 
@@ -227,6 +250,11 @@ static inline void le_end_decode(le_stream* s)
 // ----------------------------------------------------------------------------------------------------------------------------
 static inline void le_write_bits(le_stream* s, uint64_t data, uint8_t num_bits)
 {
+    // past an overrun the reservoir is frozen: without this guard bits_available would grow
+    // without bound and the shift below would be undefined
+    if (s->status != LE_OK)
+        return;
+
     s->bit_reservoir |= (data & ((1ULL << num_bits) - 1ULL)) << s->bits_available;
     s->bits_available += num_bits;
     if (s->bits_available >= 32)
@@ -255,6 +283,9 @@ static inline uint8_t le_read_bits(le_stream* s, uint8_t num_bits)
 // ----------------------------------------------------------------------------------------------------------------------------
 static inline void le_write_byte(le_stream* s, uint8_t value)
 {
+    if (s->status != LE_OK)
+        return;
+
     s->bit_reservoir |= ((uint64_t)value << s->bits_available);
     s->bits_available += 8;
     if (s->bits_available >= 32)
@@ -477,7 +508,7 @@ static inline void rice_encode(le_stream *s, uint32_t value, uint8_t k, uint8_t 
 
     // remainder or rawbyte
     if (q == q_limit)
-        le_write_byte(s, value);
+        le_write_byte(s, (uint8_t)value);
     else if (k > 0) 
         le_write_bits(s, (uint8_t)r, k);
 }
@@ -493,7 +524,8 @@ static inline uint8_t rice_decode(le_stream *s, uint8_t k, uint8_t q_escape)
 
     if (q >= q_limit)
     {
-        if (s->bits_available < (q_limit + 1)) 
+        // bound the shift: a crafted q_escape could reach 64
+        if ((q_limit + 1) >= 64 || s->bits_available < (q_limit + 1))
         {
             s->status = LE_BUFFER_OVERRUN;
             return 0;
@@ -504,13 +536,14 @@ static inline uint8_t rice_decode(le_stream *s, uint8_t k, uint8_t q_escape)
     }
 
     uint32_t total_bits = q + 1 + k;
-    if (s->bits_available < total_bits) 
+    // bound the shift: a crafted q / k pair could reach 64
+    if ((total_bits >= 64) || (s->bits_available < total_bits))
     {
         s->status = LE_BUFFER_OVERRUN;
         return 0;
     }
 
-    uint32_t val = s->bit_reservoir;
+    uint32_t val = (uint32_t)s->bit_reservoir;
     
     s->bit_reservoir >>= total_bits;
     s->bits_available -= total_bits;
@@ -578,7 +611,8 @@ static inline uint8_t golomb3_decode(le_stream* s, uint8_t k, uint8_t q_escape)
 
     uint64_t shifted = s->bit_reservoir >> prefix_bits;
     uint32_t v = (uint32_t)(shifted & ((1u << short_bits) - 1u));
-    uint32_t total_bits = prefix_bits + short_bits + ((v < cut) ? 0u : 1u);
+    uint32_t long_code = (v >= cut) ? 1u : 0u;
+    uint32_t total_bits = prefix_bits + short_bits + long_code;
     if ((total_bits >= 64) || (s->bits_available < total_bits))
     {
         s->status = LE_BUFFER_OVERRUN;
@@ -588,7 +622,8 @@ static inline uint8_t golomb3_decode(le_stream* s, uint8_t k, uint8_t q_escape)
     s->bit_reservoir >>= total_bits;
     s->bits_available -= total_bits;
 
-    uint32_t r = (v < cut) ? v : (cut + (((v - cut) << 1) | (uint32_t)((shifted >> short_bits) & 1u)));
+    uint32_t extra = (uint32_t)(shifted >> short_bits) & 1u;
+    uint32_t r = v + ((v - cut + extra) & (0u - long_code));
     return (uint8_t)(q * (3u << k) + r);
 }
 
@@ -661,10 +696,10 @@ static inline uint8_t le_decode_symbol(le_stream *restrict s, le_model *restrict
 
     if (model->is_static)
     {
-        if (model->k & LE_K_GOLOMB3)
-            index = golomb3_decode(s, model->k & LE_K_PARAM_MASK, model->q_escape);
-        else
+        if ((model->k & LE_K_GOLOMB3) == 0)
             index = rice_decode(s, model->k & LE_K_PARAM_MASK, model->q_escape);
+        else
+            index = golomb3_decode(s, model->k & LE_K_PARAM_MASK, model->q_escape);
     }
     else
     {
